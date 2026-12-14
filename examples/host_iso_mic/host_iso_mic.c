@@ -153,14 +153,19 @@ static bool xfer_pending;
 static bool ep_opened;
 static bool mic_new; // reset statistics when the new microphone starts
 
-// core1: give up on the microphone, releasing its endpoint so a later one can
-// open it again
-static void mic_stop(void) {
+// core1: closing the endpoint aborts its transfer and stops the host polling
+static void mic_close_ep(void) {
   if (ep_opened) {
     tuh_edpt_close(mic.daddr, mic.ep_desc.bEndpointAddress);
     ep_opened = false;
   }
   xfer_pending = false;
+}
+
+// core1: give up on the microphone, releasing its endpoint so a later one can
+// open it again
+static void mic_stop(void) {
+  mic_close_ep();
   paused = false;
   mic.daddr = 0;
 }
@@ -439,7 +444,7 @@ static bool find_microphone(uint8_t const *desc, uint16_t total_len, mic_info_t 
       tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const *)p;
       if (tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN &&
           ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS &&
-          ep->bmAttributes.usage != 1) { // not a speaker's explicit feedback endpoint
+          ep->bmAttributes.usage != (TUSB_ISO_EP_ATT_EXPLICIT_FB >> 4)) {
         memcpy(&cand.ep_desc, p, sizeof(tusb_desc_endpoint_t));
         have_ep = true;
       }
@@ -565,7 +570,6 @@ static void queue_iso_transfer(void) {
   };
   xfer_pending = true;
   if (!tuh_edpt_xfer(&xfer)) {
-    xfer_pending = false;
     post_msg("Failed to queue isochronous transfer");
     mic_stop();
   }
@@ -591,11 +595,7 @@ static void host_request_task(void) {
   }
   if (!paused) {
     paused = true;
-    if (ep_opened) {
-      tuh_edpt_close(mic.daddr, mic.ep_desc.bEndpointAddress); // aborts the transfer
-      ep_opened = false;
-    }
-    xfer_pending = false;
+    mic_close_ep();
     post_msg("Paused: polling stopped, SET_INTERFACE alt 0");
     if (!tuh_interface_set(mic.daddr, mic.itf_num, 0, pause_cb, 0)) {
       post_msg("Failed to send SET_INTERFACE");
@@ -701,9 +701,7 @@ static void config_desc_cb(tuh_xfer_t *xfer) {
     return;
   }
   tusb_desc_configuration_t const *cfg = (tusb_desc_configuration_t const *)cfg_desc_buf;
-  if (total_len > tu_le16toh(cfg->wTotalLength)) {
-    total_len = tu_le16toh(cfg->wTotalLength);
-  }
+  total_len = tu_min32(total_len, tu_le16toh(cfg->wTotalLength));
 
   mic_info_t found;
   if (!find_microphone(cfg_desc_buf, total_len, &found)) {
@@ -742,10 +740,8 @@ void tuh_mount_cb(uint8_t daddr) {
 // which also stops the host polling the isochronous endpoint.
 void tuh_umount_cb(uint8_t daddr) {
   if (daddr == mic.daddr) {
-    mic.daddr = 0;
-    ep_opened = false;
-    xfer_pending = false;
-    paused = false;
+    ep_opened = false; // TinyUSB already closed the endpoints
+    mic_stop();
     post_msg("Microphone unplugged");
   }
 }
